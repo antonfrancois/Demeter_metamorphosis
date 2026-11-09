@@ -21,8 +21,8 @@ from .common import (
 from .control_times import ControlTimeEditor
 
 
-MAX_STEPS = 60
-MAX_ITERATIONS = 50
+MAX_STEPS = 120
+MAX_ITERATIONS = 100
 LOG_SLIDERS = {
     "gamma",
     "spline_cost",

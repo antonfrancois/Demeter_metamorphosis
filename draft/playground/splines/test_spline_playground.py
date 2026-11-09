@@ -808,7 +808,9 @@ def test_zero_control_selection_rho_and_new_setup_extent_are_consistent():
         "Jerk",
     ]
     assert app.sliders["spline_steps"].valmin == 1
-    assert app.sliders["spline_steps"].valmax == 60
+    for solver in ("spline", "regression"):
+        assert app.sliders[f"{solver}_steps"].valmax == 120
+        assert app.sliders[f"{solver}_iterations"].valmax == 100
     assert app.make_setup().parameters.rho == pytest.approx(0.99)
     assert (
         app.buttons["view"].ax.get_position().y0
@@ -950,7 +952,7 @@ def test_zero_control_selection_rho_and_new_setup_extent_are_consistent():
     assert app.time_slider.valmax == 4
     assert app.sliders["spline_steps"].val == 4
     assert app.sliders["spline_steps"].valmin == 1
-    assert app.sliders["spline_steps"].valmax == 60
+    assert app.sliders["spline_steps"].valmax == 120
     assert app.sliders["spline_learning_rate"].val == pytest.approx(np.log10(0.04))
     assert app.sliders["spline_learning_rate"].valtext.get_text() == "4e-2"
     assert app.parameter_menu.optimized_fields.get_status() == [False, True, False]
