@@ -38,8 +38,10 @@ Press `P` or click **Parameter** for the categorized controls:
   parameters, the optimized-initial-field checkboxes, and an interactive
   normalized control-time line. Unchecked initial fields remain fixed;
   with a cold start they are zero, while a warm momentum remains at its
-  regression value. Control jerks remain optimized. Gaussian automatically selects Classic
-  because spline cometric inversion is Sobolev-only;
+  regression value. Control jerks remain optimized. Both models support Sobolev and Gaussian kernels.
+  Gaussian width is measured in pixels. In Spline mode, the Gaussian wraps
+  periodically and uses unit-peak weights. The Python wrapper accepts the same
+  width as `gaussian_sigma=3.0`, or separate widths as `gaussian_sigma=(sigma_y, sigma_x)`.
 - **Draw** contains brush size, amplitude, and vector-arrow spacing. Each
   editable field remembers its own amplitude, shown as `[x...]` in the
   source-panel title;
@@ -65,11 +67,11 @@ The two main actions follow the selected model. **Run** integrates the currently
 drawn or loaded fields. **Register** starts from the images using the selected
 Cold or Warm initialization, optimizes with temporally preconditioned LBFGS,
 then loads the optimized fields and a normal replayed
-trajectory into the same editor. Classic accepts Sobolev or Gaussian and uses
-one endpoint target. Spline requires Sobolev and uses every timed target. Warm
+trajectory into the same editor. Classic uses
+one endpoint target. Spline uses every timed target. Warm
 initialization first fits a classical geodesic regression with the selected
 regression cost, steps, iterations, and LBFGS rate, plus the shared `rho` and
-Sobolev operator parameters, then transfers its momentum with zero
+kernel settings, then transfers its momentum with zero
 acceleration, jerk, and control fields. The spline stage always uses
 source-cometric temporal block coordinates; saved and displayed shooting
 fields remain in physical coordinates.

@@ -25,7 +25,7 @@ from .data_cost import TimedSsd
 from .var_classes import TorchDataClass
 from ..utils import torchbox as tb
 from ..utils.cometric_inversion import CometricOperator
-from ..utils.reproducing_kernels import SobolevFluidOperator
+from ..utils.reproducing_kernels import GaussianRKHS, PeriodicGaussianRKHS, SobolevFluidOperator
 from ..utils.spline_data import (
     _control_mesh,
     _has_scalar_image_shape,
@@ -179,10 +179,10 @@ class MetamorphosisSplineIntegrator(Geodesic_integrator):
             raise NotImplementedError(
                 "checkpointed spline integration is not implemented"
             )
-        if not isinstance(kernelOperator, SobolevFluidOperator):
-            raise TypeError(
-                "kernelOperator must be a SobolevFluidOperator with matched L/K"
-            )
+        if not isinstance(kernelOperator, (SobolevFluidOperator, GaussianRKHS, PeriodicGaussianRKHS)):
+            raise TypeError("kernelOperator must be a SobolevFluidOperator, GaussianRKHS, or PeriodicGaussianRKHS")
+        if isinstance(kernelOperator, GaussianRKHS) and kernelOperator.border_type not in ("circular", "constant"):
+            raise ValueError("Gaussian spline kernels require self-adjoint circular or constant padding")
         controls, control_steps = _control_mesh(control_times, n_step)
 
         super().__init__(

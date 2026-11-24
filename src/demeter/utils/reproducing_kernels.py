@@ -1,4 +1,5 @@
 import math
+from numbers import Real
 from typing import Tuple, List
 import torch
 from torch.nn.functional import pad
@@ -88,7 +89,15 @@ def fft_filter(input: torch.Tensor, kernel: torch.Tensor,
 
     # pad the input tensor
     padding_shape: List[int] = flt._compute_padding(tmp_kernel.shape[2:])
-    input_pad: torch.Tensor = pad(input, padding_shape, mode=border_type)
+    if border_type == "circular" and any(k // 2 > n for k, n in zip(kernel.shape[1:], input.shape[2:])):
+        # torch circular padding can wrap only once. Large Gaussians on small images can wrap repeatedly.
+        input_pad = input
+        for axis, size in enumerate(reversed(input.shape[2:]), start=1):
+            left, right = padding_shape[2 * (axis - 1):2 * axis]
+            indices = torch.arange(-left, size + right, device=input.device) % size
+            input_pad = input_pad.index_select(-axis, indices)
+    else:
+        input_pad = pad(input, padding_shape, mode=border_type)
     #b, c, hp, wp = input_pad.shape
     expand_list = len_input_shape * [-1]
     expand_list[0] = c
@@ -620,6 +629,9 @@ class GaussianRKHS(torch.nn.Module):
         """
 
         if (self._dim == 2 and len(input.shape) == 4) or (self._dim == 3 and len(input.shape) == 5):
+            if (self.filter is flt.filter2d and self.border_type == "circular"
+                    and any(k // 2 > n for k, n in zip(self.kernel.shape[1:], input.shape[2:]))):
+                return fft_filter(input, self.kernel, self.border_type)
             return self.filter(input,self.kernel,self.border_type)
         else:
             raise ValueError(f"{self.__class__.__name__} was initialized "
@@ -1226,6 +1238,57 @@ class _SelfAdjointLinear(torch.autograd.Function):
         else:
             grad_input = ctx.application(grad_output)
         return grad_input, None
+
+
+class PeriodicGaussianRKHS(torch.nn.Module):
+    """Forward Gaussian convolution on a 2D torus, with unit-peak spatial weights."""
+
+    def __init__(self, sigma):
+        super().__init__()
+        if isinstance(sigma, Real):
+            sigma = (sigma, sigma)
+        if isinstance(sigma, (str, bytes)):
+            raise ValueError("sigma must be a pixel width or a (y, x) pair")
+        self.sigma = tuple(float(s) for s in sigma)
+        if len(self.sigma) != 2 or not all(math.isfinite(s) and s > 0 for s in self.sigma):
+            raise ValueError("sigma must be one positive pixel width or a pair of finite positive widths (y, x)")
+        self._symbol_cache = None
+
+    def init_kernel(self, image):
+        if image.ndim != 4:
+            raise ValueError("PeriodicGaussianRKHS expects [B, C, H, W]")
+
+    def get_all_arguments(self):
+        return {"name": type(self).__name__, "sigma": self.sigma}
+
+    def _apply(self, fn):
+        self._symbol_cache = None
+        return super()._apply(fn)
+
+    def _convolve(self, field):
+        height, width = field.shape[-2:]
+        key = (height, width, field.dtype, field.device, self.sigma)
+        cached = self._symbol_cache
+        if cached is None or cached[0] != key:
+            with torch.inference_mode(False), torch.no_grad():
+                axes = []
+                for size, sigma, fft in zip((height, width), self.sigma, (torch.fft.fft, torch.fft.rfft)):
+                    # Periodize the sampled Gaussian, including all wraps on small images.
+                    weights = get_gaussian_kernel1d(
+                        sigma, normalized=False, kernel_reach=8, dtype=torch.float64
+                    ).flatten()
+                    offsets = torch.arange(weights.numel(), device=weights.device) - weights.numel() // 2
+                    folded = weights.new_zeros(size).scatter_add_(0, offsets % size, weights)
+                    axes.append(fft(folded).real.clamp_min_(0))  # Remove negative roundoff in the tail.
+                symbol = (axes[0][:, None] * axes[1]).to(field)
+                cached = (key, symbol)
+                self._symbol_cache = cached
+        return torch.fft.irfft2(torch.fft.rfft2(field) * cached[1], s=(height, width))
+
+    def forward(self, field):
+        if torch.is_grad_enabled() and field.requires_grad:
+            return _SelfAdjointLinear.apply(field, self._convolve)
+        return self._convolve(field)
 
 
 class SobolevFluidOperator(torch.nn.Module):

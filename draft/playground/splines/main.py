@@ -103,8 +103,6 @@ def _parameter_overrides(
             if value is not None
         },
     )
-    if physical.get("kernel") == "gaussian" and "model" not in physical:
-        physical["model"] = "classic"
     control_times = parameters.control_times
     if args.control_steps is not None:
         control_times = tuple(step / solver.steps for step in args.control_steps)

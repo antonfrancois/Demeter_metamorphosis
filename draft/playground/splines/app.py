@@ -217,7 +217,6 @@ class SplinePlayground:
         self.parameter_menu.bind(
             on_parameter=self._on_parameter_change,
             on_model=self._on_model_change,
-            on_kernel=self._on_operator_change,
             on_initialization=self._on_spline_initialization_change,
             on_amplitude=self._on_amplitude_change,
             on_spacing=self._on_spacing_change,
@@ -664,16 +663,11 @@ class SplinePlayground:
         if self._syncing_widgets or self._running:
             return
         previous = self.parameters
-        if label == "Spline" and self.radios["kernel"].value_selected == "Gaussian":
-            self._syncing_widgets = True
-            self.radios["kernel"].set_active(0)
-            self._syncing_widgets = False
         try:
             self.parameters = self._current_parameters()
         except ValueError as error:
             self._syncing_widgets = True
             self.radios["model"].set_active(0 if previous.model == "classic" else 1)
-            self.radios["kernel"].set_active(0 if previous.kernel == "sobolev" else 1)
             self._syncing_widgets = False
             self._show_message(f"Invalid model change: {error}")
             return
@@ -699,14 +693,6 @@ class SplinePlayground:
         self.renderer.vector_spacing = int(round(value))
         self._render_panels(self._render_current)
         self.fig.canvas.draw_idle()
-
-    def _on_operator_change(self, label: str) -> None:
-        if label == "Gaussian" and self.radios["model"].value_selected == "Spline":
-            self._syncing_widgets = True
-            self.radios["model"].set_active(0)
-            self._syncing_widgets = False
-        self._on_parameter_change(0.0)
-        self._update_action_labels()
 
     def _on_device_change(self, label: str) -> None:
         if self._syncing_widgets or self._running:

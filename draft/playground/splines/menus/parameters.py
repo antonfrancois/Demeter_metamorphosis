@@ -161,7 +161,6 @@ class ParameterMenu:
         *,
         on_parameter,
         on_model,
-        on_kernel,
         on_initialization,
         on_amplitude,
         on_spacing,
@@ -175,7 +174,7 @@ class ParameterMenu:
             }.get(name, on_parameter)
             slider.on_changed(partial(self._changed, name, callback))
         self.radios["model"].on_clicked(on_model)
-        self.radios["kernel"].on_clicked(on_kernel)
+        self.radios["kernel"].on_clicked(on_parameter)
         self.radios["initialization"].on_clicked(on_initialization)
         self.radios["device"].on_clicked(on_device)
         self.optimized_fields.on_clicked(lambda _label: on_parameter(0.0))
@@ -253,7 +252,7 @@ def _panel_text(axis, x: float, y: float, text: str, **style) -> None:
 def _annotate_panels(panels: dict[str, Any]) -> None:
     model = panels["model"]
     _panel_text(model, 0.25, 0.58, r"$L v=-\alpha\Delta v-\beta\nabla(\nabla\!\cdot v)+\gamma v$\n$K=L^{-1}$")
-    _panel_text(model, 0.75, 0.58, r"$K=G_\sigma$" "\nClassic only", fontsize=9)
+    _panel_text(model, 0.75, 0.58, r"$K=G_\sigma$", fontsize=9)
     _panel_text(model, 0.5, 0.305, "OPTIMIZED INITIAL FIELDS", fontweight="bold")
     _panel_text(model, 0.5, 0.14, r"CONTROL TIMES  $\tau_c$", fontsize=9.5, fontweight="bold")
     _panel_text(model, 0.5, 0.01, "Left-click add/select, drag move, right-click remove")

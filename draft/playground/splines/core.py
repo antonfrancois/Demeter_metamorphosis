@@ -24,7 +24,7 @@ from demeter.metamorphosis.splines import (
 from demeter.metamorphosis.var_classes import Momenta
 from demeter.utils import torchbox as tb
 from demeter.utils.cometric_inversion import CometricOperator
-from demeter.utils.reproducing_kernels import GaussianRKHS, SobolevFluidOperator
+from demeter.utils.reproducing_kernels import GaussianRKHS, PeriodicGaussianRKHS, SobolevFluidOperator
 from demeter.utils.spline_data import TimedImageBatch
 from ..field_playground_core import (
     coerce_field,
@@ -153,9 +153,6 @@ def _validate_model(parameters: "SplineParameters") -> None:
     compare, symbol = {"classic": (le, "<="), "splines": (lt, "<")}[parameters.model]
     if parameters.rho < 0 or not compare(parameters.rho, 1):
         raise ValueError(f"rho must satisfy 0 <= rho {symbol} 1")
-    kernels = {"classic": ("sobolev", "gaussian"), "splines": ("sobolev",)}
-    if parameters.kernel not in kernels[parameters.model]:
-        raise ValueError("spline runs require the Sobolev operator")
 
 
 @dataclass(frozen=True)
@@ -417,6 +414,8 @@ def metric_squared_norm(
 
 def _kernel_operator(parameters: SplineParameters):
     if parameters.kernel == "gaussian":
+        if parameters.model == "splines":
+            return PeriodicGaussianRKHS(parameters.sigma)
         return GaussianRKHS(
             (parameters.sigma, parameters.sigma),
             border_type="circular",
@@ -535,7 +534,7 @@ def _scalar_field_energies(
 
 def _endpoint_fields(
     integrator: MetamorphosisSplineIntegrator,
-    kernel: SobolevFluidOperator,
+    kernel: SobolevFluidOperator | GaussianRKHS | PeriodicGaussianRKHS,
     parameters: SplineParameters,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     image = integrator.image
@@ -569,19 +568,9 @@ def run_spline(
     """Run the forward spline and return only detached node-aligned data."""
     _validate_progress_callback(progress_callback)
     parameters = setup.parameters
-    if parameters.kernel != "sobolev":
-        raise ValueError(
-            "spline integration requires the Sobolev operator; Gaussian "
-            "cometric inversion is not defined"
-        )
     run_device = resolve_device(device)
     source = setup.images.source.to(run_device)
-    kernel = SobolevFluidOperator(
-        alpha=parameters.alpha,
-        beta=parameters.beta,
-        gamma=parameters.gamma,
-        boundary="periodic",
-    )
+    kernel = _kernel_operator(parameters)
     integrator_progress: Callable[[int, int], None] | None = None
     if progress_callback is not None:
 
@@ -656,7 +645,8 @@ def _trajectory_from_final_spline_integration(
     momentum = integrator.momentum_stock.detach().cpu().contiguous()
     acceleration = integrator.acceleration_stock.detach().cpu().contiguous()
     jerk = integrator.jerk_stock.detach().cpu().contiguous()
-    vector_momentum = kernel.apply_operator(velocity).contiguous()
+    gradient = tb.spatialGradient(images, dx_convention="pixel", boundary="periodic")[:, 0]
+    vector_momentum = -sqrt(parameters.rho) * (momentum * gradient)
     velocity_energy = (velocity * vector_momentum).sum(dim=(1, 2, 3))
     field_energies = _scalar_field_energies(
         images,

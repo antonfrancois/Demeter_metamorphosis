@@ -201,8 +201,6 @@ def register_spline(
     progress_callback: Callable[[int, int], None] | None = None,
 ) -> RegistrationResult:
     """Optimize selected spline fields from a cold or geodesic-regression start."""
-    if setup.parameters.kernel != "sobolev":
-        raise ValueError("spline registration requires the Sobolev operator")
     run_device = resolve_device(device)
     source = setup.images.source.to(run_device)
     start = perf_counter()

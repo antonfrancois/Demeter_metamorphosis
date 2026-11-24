@@ -111,8 +111,7 @@ def test_parameters_require_ordered_interior_control_nodes():
         make_parameters(steps=8, control_times=(7 / 8,))
     with pytest.raises(ValueError, match="strictly increasing"):
         make_parameters(steps=8, control_times=(5 / 8, 2 / 8))
-    with pytest.raises(ValueError, match="Sobolev"):
-        SplineParameters(kernel="gaussian", model="splines")
+    assert SplineParameters(kernel="gaussian", model="splines").kernel == "gaussian"
     assert SplineParameters(rho=1, model="classic").rho == 1
     with pytest.raises(ValueError, match="rho"):
         SplineParameters(rho=1, model="splines")
@@ -455,7 +454,8 @@ def test_classic_run_rejects_drawn_non_momentum_fields():
         field.zero_()
 
 
-def test_gaussian_operator_runs_classic_and_is_rejected_for_splines(tmp_path):
+@pytest.mark.parametrize("model", ["classic", "splines"])
+def test_gaussian_run_and_saved_setup(model, tmp_path):
     torch.manual_seed(14)
     source = torch.rand(1, 1, 7, 8)
     parameters = make_parameters(
@@ -463,12 +463,14 @@ def test_gaussian_operator_runs_classic_and_is_rejected_for_splines(tmp_path):
         steps=2,
         kernel="gaussian",
         sigma=1.5,
-        model="classic",
+        model=model,
     )
     setup = zero_setup(source, source, parameters)
     setup.variables.initial_momentum.normal_(std=0.05)
 
-    trajectory = run_classic(setup, device="cpu")
+    if model == "splines":
+        setup.variables.initial_acceleration.normal_(std=0.01)
+    trajectory = (run_spline if model == "splines" else run_classic)(setup, device="cpu")
     gradient = tb.spatialGradient(
         trajectory.images,
         dx_convention="pixel",
@@ -479,7 +481,7 @@ def test_gaussian_operator_runs_classic_and_is_rejected_for_splines(tmp_path):
         (1.5, 1.5),
         border_type="circular",
         normalized=False,
-        kernel_reach=3,
+        kernel_reach=8 if model == "splines" else 3,
     )(expected_momentum)
 
     torch.testing.assert_close(trajectory.vector_momentum, expected_momentum)
@@ -488,8 +490,25 @@ def test_gaussian_operator_runs_classic_and_is_rejected_for_splines(tmp_path):
     restored = load_setup(save_setup(setup, tmp_path / "gaussian-setup.pt"))
     assert restored.parameters.kernel == "gaussian"
     assert restored.parameters.sigma == pytest.approx(1.5)
-    with pytest.raises(ValueError, match="Gaussian cometric inversion"):
-        run_spline(setup, device="cpu")
+    assert restored.parameters.model == model
+
+
+@pytest.mark.parametrize("initialization", ["cold", "warm"])
+def test_gaussian_spline_registration_with_timed_targets(initialization):
+    source = torch.zeros(1, 1, 7, 9, dtype=torch.float64)
+    source[..., 2:5, 3:6] = 1
+    targets = torch.cat((0.95 * source, 0.9 * source.roll(1, -1)))
+    settings = make_parameters(
+        kernel="gaussian", sigma=1.25, rho=0.4, steps=4, iterations=2,
+        control_times=(0.25,), initialization=initialization,
+        regression=SolverSettings(0.01, 4, 2, 1.0),
+    )
+    setup = zero_setup(source, targets, settings, target_times=(0.5, 1.0))
+    result = register_spline(setup, device="cpu")
+    assert torch.isfinite(result.trajectory.images).all()
+    assert result.setup.parameters.kernel == "gaussian"
+    assert result.trajectory.target_mse.shape == (2, settings.spline.steps + 1)
+    assert result.setup.variables.initial_momentum.abs().max() > 0
 
 
 def test_classic_button_uses_shared_workspace_and_reports_invalid_fields():
@@ -974,7 +993,8 @@ def test_zero_control_selection_rho_and_new_setup_extent_are_consistent():
         text.get_text() for text in app.parameter_menu.panels["model"].texts
     ]
     assert any("L v=" in text and "K=L" in text for text in operator_texts)
-    assert any("Classic only" in text for text in operator_texts)
+    assert any("G_\\sigma" in text for text in operator_texts)
+    assert all("Classic only" not in text for text in operator_texts)
     assert [button.label.get_text() for button in app.file_menu.buttons] == [
         "LOAD FIELD",
         "LOAD PROJECT",
@@ -1030,6 +1050,12 @@ def test_only_operator_choice_changes_the_operator():
     app.radios["kernel"].set_active(1)
     assert app.parameters.kernel == "gaussian"
     assert all(slider.active for slider in app.sliders.values())
+
+    assert app.parameters.model == "splines"
+    app.radios["model"].set_active(0)
+    app.radios["model"].set_active(1)
+    assert app.parameters.kernel == "gaussian"
+    assert app.buttons["run"].label.get_text() == "RUN SPLINE"
 
     original_alpha = app.sliders["alpha"].val
     click(app.sliders["alpha"].ax)
@@ -1206,6 +1232,7 @@ def test_cli_step_override_preserves_control_time_and_field():
     assert parameters.control_times == (0.5,)
     assert parameters.control_nodes == (20,)
     assert parameters.kernel == "gaussian"
+    assert parameters.model == "splines"
     assert parameters.sigma == pytest.approx(2.5)
     assert parameters.spline.learning_rate == pytest.approx(0.025)
     torch.testing.assert_close(

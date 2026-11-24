@@ -23,6 +23,7 @@ from .regression import MetamorphosisRegression
 from .splines import MetamorphosisSplineIntegrator, MetamorphosisSplineOptimizer
 from ..utils.reproducing_kernels import (
     GaussianRKHS,
+    PeriodicGaussianRKHS,
     VolNormalizedGaussianRKHS,
     Multi_scale_GaussianRKHS, DummyKernel, SobolevFluidOperator,
 )
@@ -55,6 +56,8 @@ def _find_meta_optimiser_from_repr_(repr_str):
 
 
 def _find_kernelOp_from_repr_(repr_str):
+    if "PeriodicGaussianRKHS" in repr_str:
+        return PeriodicGaussianRKHS
     if "SobolevFluidOperator" in repr_str:
         return SobolevFluidOperator
     if "VolNormalizedGaussianRKHS" in repr_str:

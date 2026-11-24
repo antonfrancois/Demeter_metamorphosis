@@ -14,6 +14,7 @@ from . import affine as aff
 from . import affine_decoupled as ad
 from . import regression as reg
 from . import splines as spl
+from ..utils.reproducing_kernels import PeriodicGaussianRKHS
 from ..utils.spline_data import load_timed_image_directory
 
 from ..utils import torchbox as tb
@@ -416,16 +417,22 @@ def MetamorphosisSplines(
     convergence_tol=None,
     convergence_patience=3,
     debug=False,
+    *,
+    gaussian_sigma=None,
 ):
     """Fit a metamorphosis spline to images observed at normalized times.
 
     ``source`` is fixed at time zero. ``target`` has shape ``[N, 1, H, W]``
     and ``target_times`` contains its strictly increasing observation times.
     Both observation and control times must lie on the integration mesh.
+    Supply a Sobolev or Gaussian RKHS via ``kernelOperator``, or set
+    ``gaussian_sigma`` to a width in pixels or a pair ``(sigma_y, sigma_x)``
+    for the periodic, unnormalized Gaussian.
     ``rho`` must satisfy ``0 <= rho < 1``, and ``cost_cst`` represents the
     observation variance ``sigma_I**2`` in equation (37).
     Spline shooting variables are optimized in cometric-aware temporal block
-    coordinates; returned variables remain in physical coordinates.
+    coordinates; returned variables remain in physical coordinates. Only
+    supplied fields with ``requires_grad=True`` are optimized.
 
     ``source`` may also be a directory containing ``images.csv``. In that
     form the unique time-zero image is the source and later rows are targets.
@@ -443,6 +450,10 @@ def MetamorphosisSplines(
         )
     if target is None or target_times is None:
         raise ValueError("target and target_times are required for tensor input")
+    if gaussian_sigma is not None:
+        if kernelOperator is not None:
+            raise ValueError("choose either kernelOperator or gaussian_sigma")
+        kernelOperator = PeriodicGaussianRKHS(gaussian_sigma)
     required = {
         "rho": rho,
         "cost_cst": cost_cst,
@@ -465,8 +476,8 @@ def MetamorphosisSplines(
     if not isinstance(variables_ini, spl.SplinesVariables):
         raise TypeError("variables_ini must be SplinesVariables or None")
     variables_ini = spl.SplinesVariables(
-        *(value.detach().clone() for _, value in variables_ini)
-    ).requires_grad_(True)
+        *(value.detach().clone().requires_grad_(value.requires_grad) for _, value in variables_ini)
+    )
 
     integrator = spl.MetamorphosisSplineIntegrator(
         rho=rho,
