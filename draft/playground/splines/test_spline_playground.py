@@ -2271,3 +2271,42 @@ def test_stop_during_registration_preserves_workspace(monkeypatch, method, model
         assert app.last_registration is not None and app.last_error is None
     finally:
         plt.close(app.fig)
+
+
+def test_focus_click_preserves_completed_registration(tmp_path):
+    source = torch.zeros(1, 1, 8, 8)
+    setup = zero_setup(source, source + .5, make_parameters(rho=0, steps=2, iterations=2))
+    app = SplinePlayground(setup, device="cpu")
+    canvas = app.fig.canvas
+
+    def stroke(dx, *, buttons=(1,)):
+        x, y = app.source_ax.transAxes.transform((.5, .5))
+        for name, offset, kwargs in (
+            ("button_press_event", 0, {"button": 1}),
+            ("motion_notify_event", dx, {"buttons": buttons}),
+            ("button_release_event", dx, {"button": 1}),
+        ):
+            canvas.callbacks.process(name, MouseEvent(name, canvas, x + offset, y, **kwargs))
+
+    try:
+        app.register()
+        assert app.last_error is None and app.last_registration is not None
+        for restored in (False, True):
+            if restored:
+                app.load_project(app.save_project(tmp_path / "completed"))
+            app.set_time_index(1)
+            trajectory, registration = app.cache, app.last_registration
+            field = app.editor.field.clone()
+            status = app.status_text.get_text()
+            stroke(0)                 # Refocus click.
+            stroke(2)                 # Small pointer jitter.
+            stroke(24, buttons=())    # Motion after a missed release.
+            assert app.cache is trajectory and app.last_registration is registration
+            assert app.time_slider.val == 1 and app.status_text.get_text() == status
+            assert torch.equal(app.editor.field, field)
+            assert not app.editor.history.get(app.editor.active_key)
+        stroke(24)
+        assert not torch.equal(app.editor.field, field)
+        assert app.cache is None and app.last_registration is None
+    finally:
+        plt.close(app.fig)

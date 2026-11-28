@@ -132,6 +132,7 @@ class SplinePlayground:
             active_key=self._active_field_key(),
             brush=lambda: float(self.sliders["brush"].val),
             amplitude=self._drawing_amplitude,
+            require_drag=lambda: self.cache is not None,
             color=DUAL_COLOR,
             on_change=self._on_field_changed,
         )

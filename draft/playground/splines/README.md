@@ -27,7 +27,8 @@ resets. The status line reports progress, the compute device, and image size.
 - **Control jerk** edits the absolute right limit `r(tau_c+)` at the selected mesh
   node. It is not a jerk increment.
 - Left-drag paints positive values, right-drag paints negative values, and
-  Shift-drag erases.
+  Shift-drag erases. With a trajectory on screen, click anywhere on the source
+  image to focus the window. Drag at least five screen pixels to start editing.
 - **Clear displayed field** clears only the field named above the source image.
 - **Clear all fields** clears every initial and control field while preserving
   the images and parameters.

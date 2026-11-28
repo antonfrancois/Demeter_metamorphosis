@@ -15,6 +15,7 @@ from ..field_playground_core import erase_stroke, paint_scalar_stroke
 
 
 UNDO_LIMIT = 16
+DRAG_THRESHOLD_PX = 5
 
 
 @dataclass
@@ -39,6 +40,7 @@ class ScalarFieldEditor:
         active_key: str,
         brush: Callable[[], float],
         amplitude: Callable[[], float],
+        require_drag: Callable[[], bool],
         color: str,
         on_change: Callable[[str], None],
     ) -> None:
@@ -48,6 +50,7 @@ class ScalarFieldEditor:
         self.active_key = active_key
         self.brush = brush
         self.amplitude = amplitude
+        self.require_drag = require_drag
         self.color = color
         self.on_change = on_change
         self.enabled = True
@@ -150,11 +153,22 @@ class ScalarFieldEditor:
 
     def on_motion(self, event) -> None:
         stroke = self.stroke
+        if stroke is None:
+            return
+        buttons = getattr(event, "buttons", None)
+        if buttons is not None and stroke.button not in buttons:
+            self.cancel()
+            self.figure.canvas.draw_idle()
+            return
         point = self._point(event)
-        if stroke is None or point is None:
+        if point is None:
             return
         previous = stroke.points[-1]
-        if np.hypot(point[0] - previous[0], point[1] - previous[1]) < 0.5:
+        if len(stroke.points) == 1 and self.require_drag():
+            start, end = self.axis.transData.transform([previous, point])
+            if np.hypot(*(end - start)) < DRAG_THRESHOLD_PX:
+                return
+        elif np.hypot(point[0] - previous[0], point[1] - previous[1]) < 0.5:
             return
         stroke.points.append(point)
         x, y = zip(*stroke.points)
@@ -181,6 +195,9 @@ class ScalarFieldEditor:
         release_button = getattr(event, "button", stroke.button)
         if release_button not in (None, stroke.button):
             return
+        if self.require_drag() and len(stroke.points) == 1:
+            self.cancel()
+            return
         point = self._point(event)
         if point is not None and point != stroke.points[-1]:
             stroke.points.append(point)
@@ -199,6 +216,9 @@ class ScalarFieldEditor:
                 stroke.sigma,
                 sign * stroke.amplitude,
             )
+        if torch.equal(updated, current):
+            self.figure.canvas.draw_idle()
+            return
         self._commit(self.active_key, updated)
         self.on_change("Field edited. Press Run.")
 
