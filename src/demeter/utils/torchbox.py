@@ -2231,7 +2231,8 @@ def pixel_to_2square_convention(field, is_grid=True):
     field = field.clone()
     if field.shape[-1] == 2:
         _, H, W, _ = field.shape
-        mult = torch.tensor((2 / (W - 1), 2 / (H - 1))).to(field.device)
+        mult = torch.tensor((2 / (W - 1), 2 / (H - 1)), device=field.device,
+                            dtype=field.dtype if field.is_floating_point() else None)
         if not torch.is_tensor(field):
             mult = mult.numpy()
         sub = 1 if is_grid else 0

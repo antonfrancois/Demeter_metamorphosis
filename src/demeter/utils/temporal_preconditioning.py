@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import torch
 from torch import Tensor
 
-from .cometric_inversion import CometricOperator
+from .cometric_inversion import CometricOperator, extend_spline_fields
 
 _RELATIVE_EIGENVALUE_FLOOR = 1e-6
 
@@ -61,8 +61,10 @@ def source_cometric_moments(
         generator=generator,
     )
     probe.mul_(2).sub_(1)
+    height, width = source.shape[-2:]
+    image, (probe,), (y, x) = extend_spline_fields(source.detach(), (probe,), kernel_operator)
     operator = CometricOperator(
-        source.detach(),
+        image,
         rho,
         kernel_operator,
         dx_convention="pixel",
@@ -70,14 +72,15 @@ def source_cometric_moments(
     with torch.no_grad():
         applied = operator(probe)
         inverse = operator.inverse(probe, eps=cg_eps)
+        observed = applied[..., y:y + height, x:x + width].reshape(-1)
         moments = torch.stack(
             (
                 torch.dot(probe.reshape(-1), inverse.reshape(-1)),
                 torch.dot(probe.reshape(-1), applied.reshape(-1)),
-                torch.dot(applied.reshape(-1), applied.reshape(-1)),
+                torch.dot(observed, observed),
             )
         )
-    return moments.to(device="cpu", dtype=torch.float64) / probe.numel()
+    return moments.to(device="cpu", dtype=torch.float64) / source.numel()
 
 
 def cometric_temporal_metric(

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import wraps
 from math import isfinite, sqrt
 
 import torch
@@ -24,8 +25,8 @@ from .abstract import Geodesic_integrator, Optimize_geodesicShooting
 from .data_cost import TimedSsd
 from .var_classes import TorchDataClass
 from ..utils import torchbox as tb
-from ..utils.cometric_inversion import CometricOperator
-from ..utils.reproducing_kernels import GaussianRKHS, PeriodicGaussianRKHS, SobolevFluidOperator
+from ..utils.cometric_inversion import CometricOperator, extend_spline_fields
+from ..utils.reproducing_kernels import GaussianRKHS, SobolevFluidOperator
 from ..utils.spline_data import (
     _control_mesh,
     _has_scalar_image_shape,
@@ -125,8 +126,8 @@ register_pytree_node(
 )
 
 
-class MetamorphosisSplineIntegrator(Geodesic_integrator):
-    r"""Integrate the spline shooting system on the pixel torus.
+class _SplineShooting(Geodesic_integrator):
+    r"""Integrate the spline shooting system on the computational grid.
 
     The physical deformation velocity is
 
@@ -138,6 +139,9 @@ class MetamorphosisSplineIntegrator(Geodesic_integrator):
     reconstruction. Control times must lie on the uniform integration mesh so
     no numerical step crosses a jerk discontinuity.
     """
+
+    # Integrators saved before Gaussian padding used periodic derivatives and transport.
+    gradient_boundary = deformation_boundary = "periodic"
 
     _DIAGNOSTIC_STOCK_NAMES = (
         "time_stock",
@@ -179,10 +183,11 @@ class MetamorphosisSplineIntegrator(Geodesic_integrator):
             raise NotImplementedError(
                 "checkpointed spline integration is not implemented"
             )
-        if not isinstance(kernelOperator, (SobolevFluidOperator, GaussianRKHS, PeriodicGaussianRKHS)):
-            raise TypeError("kernelOperator must be a SobolevFluidOperator, GaussianRKHS, or PeriodicGaussianRKHS")
-        if isinstance(kernelOperator, GaussianRKHS) and kernelOperator.border_type not in ("circular", "constant"):
-            raise ValueError("Gaussian spline kernels require self-adjoint circular or constant padding")
+        if not isinstance(kernelOperator, (SobolevFluidOperator, GaussianRKHS)):
+            raise TypeError("kernelOperator must be a SobolevFluidOperator or GaussianRKHS")
+        gaussian = isinstance(kernelOperator, GaussianRKHS)
+        if gaussian and (kernelOperator._dim != 2 or kernelOperator.border_type != "constant"):
+            raise ValueError("Gaussian splines require a 2D GaussianRKHS with constant zero padding")
         controls, control_steps = _control_mesh(control_times, n_step)
 
         super().__init__(
@@ -200,7 +205,9 @@ class MetamorphosisSplineIntegrator(Geodesic_integrator):
             step: index for index, step in enumerate(self.control_steps)
         }
         self.dt = 1 / n_step
-        self.field_integration_boundary = "periodic"
+        self.gradient_boundary = "replicate" if gaussian else "periodic"
+        self.deformation_boundary = "zeros" if gaussian else "periodic"
+        self.field_integration_boundary = "border" if gaussian else "periodic"
 
     def _get_rho_(self) -> float:
         return self.rho
@@ -209,14 +216,15 @@ class MetamorphosisSplineIntegrator(Geodesic_integrator):
     def _dot(vector: Tensor, gradient: Tensor) -> Tensor:
         return (vector * gradient).sum(dim=1, keepdim=True)
 
-    @staticmethod
-    def _gradient(scalar: Tensor) -> Tensor:
+    def _gradient(self, scalar: Tensor) -> Tensor:
         return tb.spatialGradient(
-            scalar, dx_convention="pixel", boundary="periodic"
+            scalar, dx_convention="pixel", boundary=self.gradient_boundary
         )[:, 0]
 
     def _divergence(self, vector: Tensor) -> Tensor:
-        return tb.periodic_divergence_2d(vector)
+        if self.gradient_boundary == "periodic":
+            return tb.periodic_divergence_2d(vector)
+        return tb.Field_divergence(dx_convention="pixel")(tb.im2grid(vector))
 
     def _advect(self, value: Tensor, source: Tensor, departure: Tensor) -> Tensor:
         return tb.imgDeform(
@@ -224,7 +232,7 @@ class MetamorphosisSplineIntegrator(Geodesic_integrator):
             departure,
             dx_convention=self.dx_convention,
             clamp=False,
-            boundary="periodic",
+            boundary=self.deformation_boundary,
         )
 
     def _cometric(self, image: Tensor) -> CometricOperator:
@@ -233,6 +241,7 @@ class MetamorphosisSplineIntegrator(Geodesic_integrator):
             self.rho,
             self.kernelOperator,
             dx_convention=self.dx_convention,
+            gradient_boundary=self.gradient_boundary,
         )
 
     def _validate_inputs(self, image: Tensor, variables) -> SplinesVariables:
@@ -646,6 +655,94 @@ class MetamorphosisSplineIntegrator(Geodesic_integrator):
         }
 
 
+class MetamorphosisSplineIntegrator(_SplineShooting):
+    """Shoot Gaussian splines on an extended grid and return the observed field of view."""
+
+    _OBSERVED_FIELDS = ("source", "image", "momentum", "acceleration", "jerk", "residuals", "force", "velocity")
+
+    @property
+    def integration_domain(self):
+        return getattr(self, "_padded_shooting", self)
+
+    def crop(self, field: Tensor) -> Tensor:
+        """Restrict a channel-first computational field to the recorded image."""
+        if self.integration_domain is self:
+            return field
+        y, x = self._margin
+        return field[..., y:-y, x:-x]
+
+    def _observed_grid(self, grid, *, coordinates=False):
+        grid = self.crop(grid.movedim(-1, -3)).movedim(-3, -1)
+        if coordinates:
+            grid = grid - grid.new_tensor(self._margin[::-1])
+        return grid
+
+    def _publish_observed_fields(self):
+        domain = self.integration_domain
+        self.save = domain.save
+        self.acceleration_energy = domain.acceleration_energy
+        for name in self._OBSERVED_FIELDS:
+            setattr(self, name, self.crop(getattr(domain, name)))
+        self.id_grid = self._observed_grid(domain.id_grid, coordinates=True)
+        self.field = self._observed_grid(domain.field)
+        if hasattr(domain, "trajectory"):
+            self.trajectory = tuple(tuple(self.crop(v) for v in node) for node in domain.trajectory)
+        if hasattr(domain, "image_stock"):
+            self.time_stock = domain.time_stock
+            for name in self._DIAGNOSTIC_STOCK_NAMES[1:]:
+                value = getattr(domain, name)
+                observed = self._observed_grid(value) if name == "field_stock" else self.crop(value)
+                setattr(self, name, observed)
+
+    @wraps(_SplineShooting.forward)
+    def forward(self, image, momenta, *args, **kwargs):
+        if not isinstance(self.kernelOperator, GaussianRKHS):
+            return super().forward(image, momenta, *args, **kwargs)
+        self._validate_inputs(image, momenta)
+        if self.integration_domain is self:
+            self._padded_shooting = _SplineShooting(**self.get_all_arguments())
+        # Release views from the previous closure before building its successor.
+        for name in (*self._OBSERVED_FIELDS, "field", "acceleration_energy", "trajectory",
+                     *self._DIAGNOSTIC_STOCK_NAMES):
+            if hasattr(self, name):
+                delattr(self, name)
+        image, fields, self._margin = extend_spline_fields(image, (v for _, v in momenta), self.kernelOperator)
+        self.initial_variables = momenta
+        domain = self.integration_domain
+        domain.rho = self.rho
+        domain.cg_eps = self.cg_eps
+        domain.forward(image, SplinesVariables(*fields), *args, **kwargs)
+        self._publish_observed_fields()
+
+    def materialize_diagnostic_stocks(self):
+        if self.integration_domain is self:
+            return super().materialize_diagnostic_stocks()
+        if not hasattr(self, "image_stock"):
+            self.integration_domain.materialize_diagnostic_stocks()
+            del self.trajectory
+            self._publish_observed_fields()
+
+    def to_device(self, device):
+        if self.integration_domain is self:
+            return super().to_device(device)
+        self.integration_domain.to_device(device)
+        self.initial_variables = self.initial_variables.to(device)
+        self.device = device
+        self._publish_observed_fields()
+
+    def get_deformation(self, from_t=0, to_t=None, save=False):
+        if self.integration_domain is self:
+            return super().get_deformation(from_t, to_t, save)
+        flow = self.integration_domain.get_deformation(from_t, to_t, save)
+        return self._observed_grid(flow, coordinates=True)
+
+    def get_deformator(self, from_t=0, to_t=None, save=False):
+        if self.integration_domain is self:
+            return super().get_deformator(from_t, to_t, save)
+        flow = self.integration_domain.get_deformator(from_t, to_t, save)
+        return self._observed_grid(flow, coordinates=True)
+
+
 class MetamorphosisSplineOptimizer(Optimize_geodesicShooting):
     r"""Optimize a spline trajectory against images observed at fixed times.
 
@@ -827,7 +924,7 @@ class MetamorphosisSplineOptimizer(Optimize_geodesicShooting):
             self.mp.cg_eps = final_cg_eps
 
     def _finalize_integrator_(self, final_parameter):
-        if not hasattr(self.mp, "_diagnostic_intervals"):
+        if not hasattr(self.mp.integration_domain, "_diagnostic_intervals"):
             self.mp.forward(
                 self.source.clone(),
                 final_parameter,

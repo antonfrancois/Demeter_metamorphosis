@@ -3,6 +3,7 @@
 from contextlib import suppress
 from itertools import compress
 from typing import Any
+from weakref import ref
 
 from matplotlib import colormaps
 from matplotlib.colors import LinearSegmentedColormap
@@ -128,6 +129,11 @@ class SplineRenderer:
         self.footers = dict(zip(axes, footers, strict=True))
         self.dynamic_artists = dynamic_artists
         self.vector_spacing = DEFAULT_VECTOR_DISPLAY_SPACING
+        self.gaussian_velocity = False
+        self.scale_velocity_per_frame = False
+        self._velocity_ref = None
+        self._gain_spacing = None
+        self._trajectory_peak = 0.0
 
     def clear_dynamic(self, axis: Any) -> None:
         self.hide_colorbar(axis)
@@ -214,22 +220,42 @@ class SplineRenderer:
         field: torch.Tensor,
         field_class: str,
     ) -> float:
-        values, x, y, factor = prepare_vector_display(
-            field,
-            spacing=self.vector_spacing,
-        )
+        values, x, y, factor = prepare_vector_display(field, spacing=self.vector_spacing)
+        return self._draw_arrows(axis, values[0], x, y, factor, field_class)
+
+    def plot_gaussian_velocity(self, velocity: torch.Tensor, index: int) -> float:
+        spacing = self.vector_spacing
+        sampled = velocity[:, :, ::spacing, ::spacing]
+        magnitudes = torch.linalg.vector_norm(sampled[index], dim=0)
+        if self.scale_velocity_per_frame:
+            peak = float(magnitudes.max())
+        else:
+            if (self._velocity_ref is None or self._velocity_ref() is not velocity
+                    or self._gain_spacing != spacing):
+                self._trajectory_peak = float(torch.linalg.vector_norm(sampled, dim=1).max())
+                self._velocity_ref = ref(velocity)
+                self._gain_spacing = spacing
+            peak = self._trajectory_peak
+        factor = 1.75 * spacing / peak if peak > 0 else 1.0
+        lengths = magnitudes * factor
+        y, x = torch.where(lengths >= 0.1 * spacing)
+        return self._draw_arrows(self.current_ax, velocity[index], x * spacing,
+                                 y * spacing, factor, FIELD_CLASS["velocity"], minlength=0)
+
+    def _draw_arrows(self, axis, values, x, y, factor, field_class, *, minlength=1):
         if not y.numel():
             return factor
         artist = axis.quiver(
             x.numpy(),
             y.numpy(),
-            (values[0, 0, y, x] * factor).numpy(),
-            (values[0, 1, y, x] * factor).numpy(),
+            (values[0, y, x] * factor).numpy(),
+            (values[1, y, x] * factor).numpy(),
             color=field_color(field_class),
             angles="xy",
             scale_units="xy",
             scale=1,
             width=0.004,
+            minlength=minlength,
             zorder=8,
         )
         self.dynamic_artists[axis].append(artist)
@@ -354,7 +380,9 @@ class SplineRenderer:
         )
         title = _current_title(cache, image_mode, current_field, index, show_image)
         factor = 1.0
-        if cache is not None and current_field is not None:
+        if cache is not None and current_field == "velocity" and self.gaussian_velocity:
+            factor = self.plot_gaussian_velocity(cache.velocity, index)
+        elif cache is not None and current_field is not None:
             factor = self.plot_field(
                 self.current_ax,
                 cache.field(current_field)[index],
@@ -414,9 +442,10 @@ class SplineRenderer:
         loss_curves: dict[str, torch.Tensor] | None = None,
         shown_loss_curves: tuple[bool, bool, bool] = (True, True, True),
         regularized_loss_label: str = "Regularized cost",
+        target_times: tuple[float | None, ...] | list[float | None] = (),
     ) -> None:
         self.clear_dynamic(self.target_ax)
-        if target_mode == "Global loss":
+        if target_mode in ("Global loss", "Next target MSE", "Closest target MSE"):
             self.target_image.set_visible(False)
             self.target_ax.set_axis_on()
             self.target_ax.set_facecolor(PANEL_COLOR)
@@ -424,7 +453,12 @@ class SplineRenderer:
             self.target_ax.set_aspect("auto")
             self.target_ax.set_box_aspect(source.shape[-2] / source.shape[-1])
             self.target_ax.set_yscale("linear")
+            self.target_ax.yaxis.set_label_position("right")
             self.target_ax.xaxis.set_major_locator(MaxNLocator(integer=True))
+            self.target_footer.set_text("")
+            if target_mode != "Global loss":
+                self._plot_target_error(cache, target_times, target_mode)
+                return
             labels = {
                 "full": "Full loss",
                 "data": "Data loss",
@@ -448,17 +482,25 @@ class SplineRenderer:
                 )
                 self.dynamic_artists[self.target_ax].append(message)
             else:
+                legend_labels = []
                 for name, values in compress(loss_curves.items(), shown_loss_curves):
                     values = torch.as_tensor(values).detach().cpu()
+                    if not len(values):
+                        continue
+                    start = min(2, max(0, len(values) - 2))
+                    legend_labels.append(f"{labels[name]} = {float(values[-1]):.4g}")
                     line, = self.target_ax.plot(
-                        np.arange(len(values)),
-                        values.numpy(),
+                        np.arange(start, len(values)),
+                        values[start:].numpy(),
+                        marker="." if len(values) == 1 else None,
                         label=labels[name],
                         color=colors[name],
                     )
                     self.dynamic_artists[self.target_ax].append(line)
                 if self.target_ax.lines:
-                    legend = self.target_ax.legend()
+                    legend = self.target_ax.legend(
+                        self.target_ax.lines, legend_labels, loc="upper right", fontsize=8
+                    )
                     self.dynamic_artists[self.target_ax].append(legend)
                     self.target_ax.relim(visible_only=True)
                     self.target_ax.set_autoscalex_on(True)
@@ -506,3 +548,38 @@ class SplineRenderer:
             rf" = \frac{{1}}{{|\Omega|}}\Vert {symbol}-I_{{\mathrm{{target}}}}\Vert_2^2"
             rf" = {latex_number(mse)}$"
         )
+
+    def _plot_target_error(self, cache, target_times, mode):
+        axis = self.target_ax
+        axis.set_title(mode)
+        axis.set_xlabel("Trajectory time")
+        axis.set_ylabel("Mean squared error")
+        axis.xaxis.set_major_locator(MaxNLocator(nbins=5))
+        axis.set_xlim(0, 1)
+        placed = sorted((t, i) for i, t in enumerate(target_times) if t is not None)
+        if cache is None or not placed:
+            axis.set_ylim(0, 1)
+            message = axis.text(.5, .5, "Run a trajectory with placed targets",
+                                transform=axis.transAxes, ha="center")
+            self.dynamic_artists[axis].append(message)
+            return
+        n = cache.images.shape[0]
+        times, rows = zip(*placed)
+        nodes = np.rint(np.asarray(times) * (n - 1)).astype(int)
+        steps = np.arange(n)
+        if mode == "Next target MSE":
+            choice = nodes.searchsorted(steps).clip(max=len(nodes) - 1)
+        else:
+            choice = np.abs(nodes[:, None] - steps).argmin(axis=0)
+        mse = cache.target_mse[np.asarray(rows)[choice], steps]
+        target_changes = np.flatnonzero(np.diff(choice)) + 1
+        for segment in np.split(steps, target_changes):
+            line, = axis.plot(segment / (n - 1), mse[segment], color="C0",
+                              marker="." if segment.size == 1 else None)
+            self.dynamic_artists[axis].append(line)
+        for t in (0., *times):
+            marker = axis.axvline(t, color="0.45", linestyle="--", linewidth=0.9)
+            self.dynamic_artists[axis].append(marker)
+        axis.relim(visible_only=True)
+        axis.set_autoscaley_on(True)
+        axis.autoscale_view(scalex=False)

@@ -56,7 +56,7 @@ from draft.playground.splines.main import (
 )
 from draft.playground.splines.menus.parameters import format_learning_rate
 from draft.playground.splines.menus.observations import ObservationTimeEditor
-from draft.playground.splines.project_io import load_project
+from draft.playground.splines.project_io import load_project, save_project
 from draft.playground.splines.registration import RegistrationResult, register_spline
 from draft.playground.splines.rendering import DUAL_CMAP, PRIMAL_CMAP
 from draft.playground.splines.styles import FIELD_CLASS, INK_COLOR
@@ -471,26 +471,83 @@ def test_gaussian_run_and_saved_setup(model, tmp_path):
     if model == "splines":
         setup.variables.initial_acceleration.normal_(std=0.01)
     trajectory = (run_spline if model == "splines" else run_classic)(setup, device="cpu")
-    gradient = tb.spatialGradient(
-        trajectory.images,
-        dx_convention="pixel",
-        boundary="periodic",
-    )[:, 0]
-    expected_momentum = -(parameters.rho**0.5) * (trajectory.momentum * gradient)
-    expected_velocity = GaussianRKHS(
-        (1.5, 1.5),
-        border_type="circular",
-        normalized=False,
-        kernel_reach=8 if model == "splines" else 3,
-    )(expected_momentum)
-
-    torch.testing.assert_close(trajectory.vector_momentum, expected_momentum)
-    torch.testing.assert_close(trajectory.velocity, expected_velocity)
+    if model == "splines":
+        # The zero-extended initial momentum gives an exact on-frame reference.
+        # Subsequent velocities also depend on the evolving exterior fields.
+        image, momentum = trajectory.images[:1], trajectory.momentum[:1]
+        kernel = GaussianRKHS((1.5, 1.5), normalized=False)
+        boundary = "replicate"
+    else:
+        image, momentum = trajectory.images, trajectory.momentum
+        kernel = GaussianRKHS((1.5, 1.5), border_type="circular", normalized=False)
+        boundary = "periodic"
+    gradient = tb.spatialGradient(image, dx_convention="pixel", boundary=boundary)[:, 0]
+    expected_momentum = -(parameters.rho**0.5) * momentum * gradient
+    torch.testing.assert_close(trajectory.vector_momentum[:len(image)], expected_momentum)
+    torch.testing.assert_close(trajectory.velocity[:len(image)], kernel(expected_momentum))
     assert torch.isfinite(trajectory.images).all()
     restored = load_setup(save_setup(setup, tmp_path / "gaussian-setup.pt"))
     assert restored.parameters.kernel == "gaussian"
     assert restored.parameters.sigma == pytest.approx(1.5)
     assert restored.parameters.model == model
+
+
+def test_registration_uses_saved_rho_on_first_gaussian_selection(tmp_path):
+    source = torch.linspace(0, 1, 9).repeat(8, 1)[None, None]
+    saved = make_parameters(rho=.7022935984308131, steps=3, iterations=4)
+    setup = zero_setup(source, source.roll(1, -1), saved)
+    project = save_project(setup, tmp_path / "cycle")
+    app = SplinePlayground(zero_setup(source, parameters=replace(saved, rho=0.)), device="cpu")
+    try:
+        trajectories = []
+        for touch_rho in (False, True):
+            app.load_project(project)
+            app.set_modal("parameters")
+            app.radios["kernel"].set_active(1)
+            if touch_rho:
+                app.sliders["rho"].set_val(.6)
+                app.sliders["rho"].set_val(saved.rho)
+            app.set_modal(None)
+            app.register()
+            assert app.last_error is None
+            assert app.last_registration.setup.parameters.rho == saved.rho
+            assert app.cache.velocity.abs().max() > 0
+            trajectories.append(app.cache)
+        torch.testing.assert_close(trajectories[0].velocity, trajectories[1].velocity)
+        torch.testing.assert_close(trajectories[0].images, trajectories[1].images)
+    finally:
+        plt.close(app.fig)
+
+
+def test_gaussian_rho_slider_drives_run_and_register():
+    source = torch.linspace(0, 1, 11).expand(1, 1, 8, -1).contiguous()
+    setup = zero_setup(source, source.roll(1, -1), make_parameters(
+        rho=0., kernel="gaussian", sigma=1., steps=3, iterations=2,
+    ))
+    setup.variables.initial_momentum.fill_(.5)
+    app = SplinePlayground(setup, device="cpu")
+    try:
+        app.run()
+        assert torch.count_nonzero(app.cache.velocity) == 0
+        app.set_modal("parameters")
+        slider = app.sliders["rho"]
+        assert slider.valmax >= .993
+        x, y = slider.ax.transData.transform((.993, .5))
+        for event in ("button_press_event", "button_release_event"):
+            app.fig.canvas.callbacks.process(event, MouseEvent(event, app.fig.canvas, x, y, button=1))
+        app.set_modal(None)
+        assert slider.val == pytest.approx(.993)
+        gradient = tb.spatialGradient(source, dx_convention="pixel", boundary="replicate")[:, 0]
+        kernel = GaussianRKHS((1., 1.), normalized=False)
+        for action in (app.run, app.register):
+            action()
+            assert app.last_error is None
+            momentum = app.cache.momentum[:1]
+            expected = -(.993 ** .5) * kernel(momentum * gradient)
+            assert expected.abs().max() > 0
+            torch.testing.assert_close(app.cache.velocity[:1], expected)
+    finally:
+        plt.close(app.fig)
 
 
 @pytest.mark.parametrize("initialization", ["cold", "warm"])
@@ -1354,7 +1411,7 @@ def test_overlay_menu_and_current_image_modes():
     app.overlay_radios["current_field"].set_active(6)
     assert app.current_field == "vector_momentum"
     assert r"\Vert m(t)\Vert_{V^*}^2" in app.current_footer.get_text()
-    app.sliders["spacing"].set_val(9)
+    app.overlay_menu.spacing.set_val(9)
     assert app.renderer.vector_spacing == 9
     quivers = [
         artist
@@ -1822,7 +1879,16 @@ def test_loss_plot_limits_ignore_large_image_extent():
     app.overlay_radios["target_mode"].set_active(2)
 
     assert app.target_ax.get_xlim()[1] < 3
-    assert app.target_ax.get_ylim()[1] < 350
+    assert app.target_ax.get_ylim()[1] < 250
+    for line in app.target_ax.lines:
+        np.testing.assert_array_equal(line.get_xdata(), [1, 2])
+    legend = app.target_ax.get_legend()
+    assert [entry.get_text() for entry in legend.get_texts()] == [
+        "Full loss = 180.1", "Data loss = 180", "Regularized acceleration cost = 0.1",
+    ]
+    bounds = legend.get_window_extent().transformed(app.target_ax.transAxes.inverted())
+    assert 0 <= bounds.x0 < bounds.x1 <= 1 and bounds.x1 > 0.95
+    assert 0 <= bounds.y0 < bounds.y1 <= 1 and bounds.y1 > 0.95
     assert all(float(tick).is_integer() for tick in app.target_ax.get_xticks())
     colors = {line.get_label(): line.get_color() for line in app.target_ax.lines}
     app.set_time_index(1)
@@ -2108,3 +2174,100 @@ def test_register_spline_optimizes_only_selected_fields_and_always_controls():
     assert torch.count_nonzero(result.setup.variables.initial_momentum) == 0
     assert torch.count_nonzero(result.setup.variables.initial_acceleration) == 0
     assert torch.count_nonzero(result.setup.variables.initial_jerk) == 0
+
+
+def test_gaussian_velocity_uniform_grid_and_shared_gain():
+    source = torch.zeros(1, 1, 9, 9)
+    app = SplinePlayground(zero_setup(source, parameters=make_parameters(
+        kernel="gaussian", steps=2)), device="cpu")
+    try:
+        app.run()
+        velocity = torch.zeros_like(app.cache.velocity)
+        velocity[0, 0, 3, 6] = 2
+        velocity[1, 0, 3, 6] = 8
+        velocity[:2, 0, 6, 6] = velocity[:2, 0, 3, 6] / 16  # 6.25% of each frame's peak.
+        velocity[:2, 0, 0, 0] = .1      # Below the visibility threshold in either mode.
+        velocity[:, 0, 1, 2] = 30        # Off the sampling grid.
+        app.cache = replace(app.cache, velocity=velocity)
+        app.set_modal("view")
+        assert app.overlay_menu.spacing.ax.get_visible()
+        app.overlay_menu.spacing.set_val(3)
+        app.set_modal(None)
+        for i, expected in ((0, [1.3125]), (1, [5.25, 5.25 / 16])):
+            app.set_time_index(i)
+            arrow, = app.current_ax.collections
+            assert list(zip(arrow.X, arrow.Y)) == ([(6, 3)] if i == 0 else [(6, 3), (6, 6)])
+            assert arrow.U == pytest.approx(expected)
+        app.set_time_index(2)
+        assert len(app.current_ax.collections) == 0
+        app.set_modal("view")
+        scale = app.overlay_radios["velocity_scale"]
+        assert scale.ax.get_position().y1 < app.overlay_menu.spacing.ax.get_position().y0
+        scale.set_active(1)
+        app.set_modal(None)
+        assert len(app.current_ax.collections) == 0
+        for i in (0, 1):
+            app.set_time_index(i)
+            arrow, = app.current_ax.collections
+            assert list(zip(arrow.X, arrow.Y)) == [(6, 3), (6, 6)]
+            assert arrow.U == pytest.approx([5.25, 5.25 / 16])
+        app.set_modal("view")
+        scale.set_active(0)
+        app.set_modal(None)
+        app.set_time_index(0)
+        assert app.current_ax.collections[0].U == pytest.approx([1.3125])
+    finally:
+        plt.close(app.fig)
+
+
+def test_target_error_curves_follow_time_and_mark_observations():
+    source = torch.zeros(1, 1, 6, 6)
+    setup = zero_setup(source, torch.cat([source + .5, source + 1]),
+                       make_parameters(steps=8), target_times=(.25, .75))
+    app = SplinePlayground(setup, device="cpu")
+    try:
+        app.run()
+        for choice, split in ((3, 3), (4, 5)):
+            app.overlay_radios["target_mode"].set_active(choice)
+            first, second, *markers = app.target_ax.lines
+            np.testing.assert_allclose(first.get_xdata(), np.arange(split) / 8)
+            np.testing.assert_allclose(second.get_xdata(), np.arange(split, 9) / 8)
+            np.testing.assert_allclose(first.get_ydata(), .25)
+            np.testing.assert_allclose(second.get_ydata(), 1.)
+            assert [line.get_xdata()[0] for line in markers] == [0, .25, .75]
+            assert all(line.get_linestyle() == "--" for line in markers)
+    finally:
+        plt.close(app.fig)
+
+
+@pytest.mark.parametrize("method,model", [("click", "splines"), ("key", "classic")])
+def test_stop_during_registration_preserves_workspace(monkeypatch, method, model):
+    source = torch.linspace(0, 1, 12).expand(1, 1, 12, 12).contiguous()
+    setup = zero_setup(source, source.roll(2, -1),
+                       make_parameters(kernel="gaussian", model=model, steps=4, iterations=5))
+    app = SplinePlayground(setup, device="cpu")
+    try:
+        app.run()
+        previous = app.cache
+        canvas = app.fig.canvas
+        button = app.buttons["register"]
+        def stop_during_fit():
+            if button.label.get_text() != "STOP  [S]" or app._registration_stop.is_set():
+                return
+            if method == "key":
+                canvas.callbacks.process("key_press_event", KeyEvent("key_press_event", canvas, key="S"))
+            else:
+                x, y = button.ax.transAxes.transform((.5, .5))
+                for name in ("button_press_event", "button_release_event"):
+                    canvas.callbacks.process(name, MouseEvent(name, canvas, x, y, button=1))
+
+        with monkeypatch.context() as m:
+            m.setattr(canvas, "flush_events", stop_during_fit)
+            app.register()
+        assert "Registration stopped" in app.status_text.get_text()
+        assert app.cache is previous and app.last_error is None
+        assert not app._running and button.active and "REGISTER" in button.label.get_text()
+        app.register()
+        assert app.last_registration is not None and app.last_error is None
+    finally:
+        plt.close(app.fig)

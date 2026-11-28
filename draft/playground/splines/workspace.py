@@ -171,7 +171,7 @@ def build_workspace(
     fig.text(
         0.012,
         0.975,
-        "P  parameters\nV  view menu\nI  images\nL  files\nR  run\nG  register\n"
+        "P  parameters\nV  view menu\nI  images\nL  files\nR  run\nG  register / S  stop\n"
         "Arrow keys  move in time\n[ / ]  knots\n"
         "Mouse L/R  paint +/-\nShift-drag  erase",
         ha="left",

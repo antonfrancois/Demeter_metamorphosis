@@ -2,6 +2,8 @@ import torch
 # import __init__
 import sys
 from pathlib import Path
+from numbers import Real
+from math import isfinite
 from icecream import ic
 from warnings import warn
 
@@ -14,7 +16,7 @@ from . import affine as aff
 from . import affine_decoupled as ad
 from . import regression as reg
 from . import splines as spl
-from ..utils.reproducing_kernels import PeriodicGaussianRKHS
+from ..utils.reproducing_kernels import GaussianRKHS
 from ..utils.spline_data import load_timed_image_directory
 
 from ..utils import torchbox as tb
@@ -427,7 +429,8 @@ def MetamorphosisSplines(
     Both observation and control times must lie on the integration mesh.
     Supply a Sobolev or Gaussian RKHS via ``kernelOperator``, or set
     ``gaussian_sigma`` to a width in pixels or a pair ``(sigma_y, sigma_x)``
-    for the periodic, unnormalized Gaussian.
+    for Demeter Gaussian convolution with unit peak on a padded grid. Loss observations
+    and returned images use the original field of view.
     ``rho`` must satisfy ``0 <= rho < 1``, and ``cost_cst`` represents the
     observation variance ``sigma_I**2`` in equation (37).
     Spline shooting variables are optimized in cometric-aware temporal block
@@ -453,7 +456,12 @@ def MetamorphosisSplines(
     if gaussian_sigma is not None:
         if kernelOperator is not None:
             raise ValueError("choose either kernelOperator or gaussian_sigma")
-        kernelOperator = PeriodicGaussianRKHS(gaussian_sigma)
+        sigma = (gaussian_sigma,) * 2 if isinstance(gaussian_sigma, Real) else gaussian_sigma
+        if not isinstance(sigma, (tuple, list)) or len(sigma) != 2 or not all(
+            isinstance(s, Real) and isfinite(s) and s > 0 for s in sigma
+        ):
+            raise ValueError("gaussian_sigma must be a positive pixel width or a (y, x) pair")
+        kernelOperator = GaussianRKHS(tuple(sigma), normalized=False)
     required = {
         "rho": rho,
         "cost_cst": cost_cst,

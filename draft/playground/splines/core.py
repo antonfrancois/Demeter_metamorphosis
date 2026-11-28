@@ -23,8 +23,8 @@ from demeter.metamorphosis.splines import (
 )
 from demeter.metamorphosis.var_classes import Momenta
 from demeter.utils import torchbox as tb
-from demeter.utils.cometric_inversion import CometricOperator
-from demeter.utils.reproducing_kernels import GaussianRKHS, PeriodicGaussianRKHS, SobolevFluidOperator
+from demeter.utils.cometric_inversion import CometricOperator, extend_spline_fields
+from demeter.utils.reproducing_kernels import GaussianRKHS, SobolevFluidOperator
 from demeter.utils.spline_data import TimedImageBatch
 from ..field_playground_core import (
     coerce_field,
@@ -403,6 +403,7 @@ def metric_squared_norm(
     vector = vector.to(device=image.device, dtype=image.dtype)
     kernel = _kernel_operator(parameters)
     with torch.no_grad():
+        image, (vector,), _ = extend_spline_fields(image, (vector,), kernel)
         covector = CometricOperator(
             image,
             parameters.rho,
@@ -414,13 +415,10 @@ def metric_squared_norm(
 
 def _kernel_operator(parameters: SplineParameters):
     if parameters.kernel == "gaussian":
-        if parameters.model == "splines":
-            return PeriodicGaussianRKHS(parameters.sigma)
         return GaussianRKHS(
             (parameters.sigma, parameters.sigma),
-            border_type="circular",
+            border_type="constant" if parameters.model == "splines" else "circular",
             normalized=False,
-            kernel_reach=3,
         )
     return SobolevFluidOperator(
         alpha=parameters.alpha,
@@ -460,6 +458,7 @@ def _decompose_image_nodes(
     source: torch.Tensor,
     fields: torch.Tensor,
     residuals: torch.Tensor,
+    boundary: str = "periodic",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Replay deformation-only and photometric-only counterfactual images."""
     n_steps = fields.shape[0]
@@ -480,7 +479,7 @@ def _decompose_image_nodes(
             departure,
             dx_convention="pixel",
             clamp=False,
-            boundary="periodic",
+            boundary=boundary,
         )
         photometric_only = photometric_only + dt * residual[None]
         deformed_nodes.append(deformed_source[0].clone())
@@ -532,30 +531,15 @@ def _scalar_field_energies(
     return {name: torch.stack(values) for name, values in energies.items()}
 
 
-def _endpoint_fields(
-    integrator: MetamorphosisSplineIntegrator,
-    kernel: SobolevFluidOperator | GaussianRKHS | PeriodicGaussianRKHS,
-    parameters: SplineParameters,
-) -> tuple[torch.Tensor, torch.Tensor]:
+def _endpoint_fields(integrator):
     image = integrator.image
-    acceleration = integrator.acceleration
-    if parameters.rho == 0:
-        force = acceleration
-        velocity = image.new_zeros((1, 2) + image.shape[-2:])
-        return force, velocity
-
-    force = CometricOperator(
-        image,
-        parameters.rho,
-        kernel,
-        dx_convention="pixel",
-    ).inverse(acceleration, eps=parameters.cg_tolerance)
-    gradient = tb.spatialGradient(
-        image,
-        dx_convention="pixel",
-        boundary="periodic",
-    )[:, 0]
-    velocity = -sqrt(parameters.rho) * kernel(integrator.momentum * gradient)
+    if integrator.rho == 0:
+        return integrator.acceleration, image.new_zeros((1, 2) + image.shape[-2:])
+    cometric = integrator._cometric(image)
+    force = cometric.inverse(integrator.acceleration, eps=integrator.cg_eps)
+    velocity = -sqrt(integrator.rho) * integrator.kernelOperator(
+        integrator.momentum * cometric.image_gradient[:, 0]
+    )
     return force, velocity
 
 
@@ -618,34 +602,32 @@ def _trajectory_from_final_spline_integration(
     """Build playground data from an optimizer's retained final integration."""
     start = perf_counter() if started_at is None else started_at
     integrator.materialize_diagnostic_stocks()
-    kernel = integrator.kernelOperator
-    device = integrator.source.device
+    crop = integrator.crop
+    domain = integrator.integration_domain
+    device = domain.source.device
     with torch.no_grad():
-        endpoint_force, endpoint_velocity = _endpoint_fields(
-            integrator,
-            kernel,
-            parameters,
-        )
+        endpoint_force, endpoint_velocity = _endpoint_fields(domain)
         deformed_source, photometric_only = _decompose_image_nodes(
-            integrator.source,
-            integrator.field_stock.to(device),
-            integrator.residuals_stock.to(device),
+            domain.source,
+            domain.field_stock.to(device),
+            domain.residuals_stock.to(device),
+            boundary=domain.deformation_boundary,
         )
     _synchronize_cuda(device)
 
-    images = integrator.image_stock.detach().cpu().contiguous()
+    images = domain.image_stock.detach().cpu().contiguous()
     force = torch.cat(
-        (integrator.force_stock, endpoint_force.detach().cpu()),
+        (domain.force_stock, endpoint_force.detach().cpu()),
         dim=0,
     ).contiguous()
     velocity = torch.cat(
-        (integrator.velocity_stock, endpoint_velocity.detach().cpu()),
+        (domain.velocity_stock, endpoint_velocity.detach().cpu()),
         dim=0,
     ).contiguous()
-    momentum = integrator.momentum_stock.detach().cpu().contiguous()
-    acceleration = integrator.acceleration_stock.detach().cpu().contiguous()
-    jerk = integrator.jerk_stock.detach().cpu().contiguous()
-    gradient = tb.spatialGradient(images, dx_convention="pixel", boundary="periodic")[:, 0]
+    momentum = domain.momentum_stock.detach().cpu().contiguous()
+    acceleration = domain.acceleration_stock.detach().cpu().contiguous()
+    jerk = domain.jerk_stock.detach().cpu().contiguous()
+    gradient = domain._gradient(images)
     vector_momentum = -sqrt(parameters.rho) * (momentum * gradient)
     velocity_energy = (velocity * vector_momentum).sum(dim=(1, 2, 3))
     field_energies = _scalar_field_energies(
@@ -659,19 +641,20 @@ def _trajectory_from_final_spline_integration(
         "velocity": velocity_energy,
         "vector_momentum": velocity_energy,
     }
+    images = crop(images).contiguous()
     target_errors = target_mse(images, targets.to(dtype=images.dtype))
     if progress_callback is not None:
         progress_callback(parameters.spline.steps, parameters.spline.steps)
     return SplineTrajectory(
         images=images,
-        deformed_source=deformed_source.detach().cpu().contiguous(),
-        photometric_only=photometric_only.detach().cpu().contiguous(),
-        momentum=momentum,
-        force=force,
-        acceleration=acceleration,
-        jerk=jerk,
-        velocity=velocity,
-        vector_momentum=vector_momentum,
+        deformed_source=crop(deformed_source).detach().cpu().contiguous(),
+        photometric_only=crop(photometric_only).detach().cpu().contiguous(),
+        momentum=crop(momentum).contiguous(),
+        force=crop(force).contiguous(),
+        acceleration=crop(acceleration).contiguous(),
+        jerk=crop(jerk).contiguous(),
+        velocity=crop(velocity).contiguous(),
+        vector_momentum=crop(vector_momentum).contiguous(),
         field_energies=field_energies,
         target_mse=target_errors,
         elapsed_seconds=perf_counter() - start,

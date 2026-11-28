@@ -6,12 +6,15 @@ Version: July 23, 2026.
 from __future__ import annotations
 
 from bisect import bisect_left
+from concurrent.futures import CancelledError, ThreadPoolExecutor, wait
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 from time import perf_counter
 from typing import Any
 
+import matplotlib.pyplot as plt
 import torch
 
 from demeter.metamorphosis.splines import SplinesVariables
@@ -19,6 +22,7 @@ from demeter.utils.spline_data import load_timed_image_directory
 
 from ..field_playground_core import resize_field
 from .core import (
+    _kernel_operator,
     SplineParameters,
     SplineSetup,
     SplineTrajectory,
@@ -110,6 +114,7 @@ class SplinePlayground:
         self.show_current_image = True
         self.control_index = 0
         self.active_modal: str | None = None
+        self._registration_stop: Event | None = None
         self._running = False
         self._syncing_widgets = False
         self._pending_parameter_change = False
@@ -217,9 +222,9 @@ class SplinePlayground:
         self.parameter_menu.bind(
             on_parameter=self._on_parameter_change,
             on_model=self._on_model_change,
+            on_kernel=self._on_kernel_change,
             on_initialization=self._on_spline_initialization_change,
             on_amplitude=self._on_amplitude_change,
-            on_spacing=self._on_spacing_change,
             on_device=self._on_device_change,
         )
 
@@ -239,7 +244,6 @@ class SplinePlayground:
         )
         self.sliders = self.parameter_menu.sliders
         self.radios = self.parameter_menu.radios
-        self.renderer.vector_spacing = round(self.sliders["spacing"].val)
         self.control_time_editor = self.parameter_menu.control_times
 
     def _build_overlay_menu(self) -> None:
@@ -248,6 +252,7 @@ class SplinePlayground:
             self.parameters,
             on_control_select=self._select_control_time,
         )
+        self.overlay_menu.spacing.on_changed(self._on_spacing_change)
         self.overlay_radios = self.overlay_menu.radios
         self.overlay_checks = self.overlay_menu.checks
         self.overlay_control_selector = self.overlay_menu.control_times
@@ -257,6 +262,7 @@ class SplinePlayground:
             on_current_image=self._on_current_image_toggle,
             on_image_mode=self._on_current_image_mode,
             on_current_field=self._on_current_field,
+            on_velocity_scale=self._on_velocity_scale_change,
             on_target_mode=self._on_target_mode,
             on_target_loss=self._on_target_loss_change,
         )
@@ -399,9 +405,6 @@ class SplinePlayground:
         finally:
             self._syncing_widgets = syncing
 
-    def _current_parameters(self) -> SplineParameters:
-        return self.parameter_menu.read(self.parameters)
-
     def _minimum_regression_steps(self) -> int:
         times = self.parameters.projected_control_times + tuple(
             float(time) for time in self.series.times if time is not None
@@ -427,7 +430,7 @@ class SplinePlayground:
         *,
         preserve_targets: bool = False,
     ) -> SplineSetup:
-        parameters = self._current_parameters()
+        parameters = self.parameters
         if model is not None:
             parameters = replace(parameters, model=model)
         if parameters.control_times:
@@ -619,7 +622,7 @@ class SplinePlayground:
                 self._syncing_widgets = False
 
         try:
-            parameters = self._current_parameters()
+            parameters = self.parameter_menu.read(self.parameters)
         except ValueError as error:
             restore_mesh_widgets()
             self._show_message(f"Invalid step count: {error}")
@@ -659,12 +662,18 @@ class SplinePlayground:
         self._on_parameter_change(0.0)
         self.fig.canvas.draw_idle()
 
+    def _on_kernel_change(self, label: str) -> None:
+        if self._syncing_widgets or self._running:
+            return
+        self.parameters = replace(self.parameters, kernel=label.lower())
+        self._invalidate("Parameters changed. Press Run.")
+
     def _on_model_change(self, label: str) -> None:
         if self._syncing_widgets or self._running:
             return
         previous = self.parameters
         try:
-            self.parameters = self._current_parameters()
+            self.parameters = replace(previous, model="splines" if label == "Spline" else "classic")
         except ValueError as error:
             self._syncing_widgets = True
             self.radios["model"].set_active(0 if previous.model == "classic" else 1)
@@ -691,6 +700,11 @@ class SplinePlayground:
         if self._syncing_widgets or self._running:
             return
         self.renderer.vector_spacing = int(round(value))
+        self._render_panels(self._render_current)
+        self.fig.canvas.draw_idle()
+
+    def _on_velocity_scale_change(self, label: str) -> None:
+        self.renderer.scale_velocity_per_frame = label == "Per-frame scale"
         self._render_panels(self._render_current)
         self.fig.canvas.draw_idle()
 
@@ -934,6 +948,8 @@ class SplinePlayground:
     def _on_key_press(self, event) -> None:
         key = (event.key or "").lower()
         if self._running:
+            if key == "s" and self._registration_stop is not None:
+                self.register()
             return
         modal = {
             "p": "parameters",
@@ -1109,7 +1125,7 @@ class SplinePlayground:
             self._target_markers[marker] = index
 
     def run(self) -> None:
-        if self._current_parameters().model == "classic":
+        if self.parameters.model == "classic":
             self.run_classic()
         else:
             self.run_spline()
@@ -1155,7 +1171,11 @@ class SplinePlayground:
         self.fig.canvas.draw_idle()
 
     def register(self) -> None:
-        if self._current_parameters().model == "classic":
+        if self._registration_stop is not None:
+            self._registration_stop.set()
+            self._show_message("Stopping registration…")
+            return
+        if self.parameters.model == "classic":
             self.register_classic()
         else:
             self.register_spline()
@@ -1169,29 +1189,67 @@ class SplinePlayground:
     def _run_registration(self, model: str, runner) -> None:
         model_label = model
         if model == "splines":
-            initialization = {"cold": "cold", "warm": "geodesic"}[self._current_parameters().initialization]
+            initialization = {"cold": "cold", "warm": "geodesic"}[self.parameters.initialization]
             model_label = f"{initialization} spline"
         if not self._begin_operation(f"Optimizing {model_label} from the images..."):
             return
         try:
             setup = self.make_setup(model)
-            self._running_label = f"optimized {model_label} replay"
-            result = runner(
-                setup,
-                device=self.device,
-                progress_callback=self._show_run_progress,
-            )
+            result = self._compute_registration(setup, runner, model_label)
             self._apply_registration_result(result)
             self._set_status(
                 f"{model_label.capitalize()} registration complete in "
                 f"{result.elapsed_seconds:.3g}s. Optimized fields loaded."
             )
+        except CancelledError:
+            self._set_status("Registration stopped.")
         except Exception as error:
             self.last_error = error
             self._set_status(f"ERROR: {type(error).__name__}: {error}")
         finally:
+            self._registration_stop = None
+            self._update_action_labels()
             self._finish_operation()
-        self._render()
+        if plt.fignum_exists(self.fig.number):
+            self._render()
+
+    def _compute_registration(self, setup, runner, model_label):
+        stop = self._registration_stop = Event()
+        self.buttons["register"].label.set_text("STOP  [S]")
+        self.buttons["register"].active = True
+        self.fig.canvas.draw_idle()
+        self._running_label = f"optimized {model_label} replay"
+        progress = None
+
+        def check_stop(*_args):
+            if stop.is_set():
+                raise CancelledError()
+
+        def report(completed, total):
+            nonlocal progress
+            check_stop()
+            progress = completed, total
+
+        kernel = _kernel_operator(setup.parameters)
+        # Each shooting step applies this kernel, including warm initialization.
+        with kernel.register_forward_pre_hook(check_stop), ThreadPoolExecutor(max_workers=1) as worker:
+            future = worker.submit(runner, setup, device=self.device,
+                                   kernel=kernel, progress_callback=report)
+            shown = None
+            while not future.done():
+                wait((future,), timeout=0.05)
+                if plt.fignum_exists(self.fig.number):
+                    self.fig.canvas.flush_events()
+                if not plt.fignum_exists(self.fig.number):
+                    stop.set()
+                    continue
+                latest = progress
+                if latest != shown and not stop.is_set():
+                    self._show_run_progress(*latest)
+                    shown = latest
+            result = future.result()
+            check_stop()
+        return result
 
     def _begin_operation(self, status: str) -> bool:
         if self._running or getattr(self.fig.canvas, "mouse_grabber", None) is not None:
@@ -1259,7 +1317,7 @@ class SplinePlayground:
             self.editor.field,
             self.input_kind,
             self.control_index,
-            self._current_parameters(),
+            self.parameters,
             self._drawing_amplitude(),
             self.show_input_image,
         )
@@ -1268,6 +1326,7 @@ class SplinePlayground:
         return min(int(round(self.time_slider.val)), self.parameters.spline.steps)
 
     def _render_current(self) -> None:
+        self.renderer.gaussian_velocity = self.parameters.kernel == "gaussian"
         self.renderer.render_current(
             self.series.source,
             self.cache,
@@ -1298,6 +1357,7 @@ class SplinePlayground:
             loss_curves,
             self.overlay_checks["target_loss"].get_status(),
             regularized_loss_label,
+            self.series.times,
         )
 
     def _render_metrics(self) -> None:
@@ -1404,7 +1464,7 @@ class SplinePlayground:
 
     def load_timed_directory(self, path: str | Path) -> None:
         batch = load_timed_image_directory(path)
-        parameters = replace(self._current_parameters(), model="splines")
+        parameters = replace(self.parameters, model="splines")
         setup = zero_setup(
             batch.source,
             batch.target,

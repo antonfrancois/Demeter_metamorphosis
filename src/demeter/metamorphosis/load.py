@@ -23,7 +23,6 @@ from .regression import MetamorphosisRegression
 from .splines import MetamorphosisSplineIntegrator, MetamorphosisSplineOptimizer
 from ..utils.reproducing_kernels import (
     GaussianRKHS,
-    PeriodicGaussianRKHS,
     VolNormalizedGaussianRKHS,
     Multi_scale_GaussianRKHS, DummyKernel, SobolevFluidOperator,
 )
@@ -56,8 +55,6 @@ def _find_meta_optimiser_from_repr_(repr_str):
 
 
 def _find_kernelOp_from_repr_(repr_str):
-    if "PeriodicGaussianRKHS" in repr_str:
-        return PeriodicGaussianRKHS
     if "SobolevFluidOperator" in repr_str:
         return SobolevFluidOperator
     if "VolNormalizedGaussianRKHS" in repr_str:
@@ -185,6 +182,10 @@ def load_optimize_geodesicShooting(file_name, path=None, verbose=True):
 
         def find_class(self, module, name):
             # print(f"Unpickler DEBUG : module:{module}, name:{name}")
+            if module == GaussianRKHS.__module__ and name == "PeriodicGaussianRKHS":
+                # Heavy legacy saves carry the old module state. Rebuild its
+                # classic kernel from the saved arguments after unpickling.
+                return GaussianRKHS
             if module == "torch.storage" and name == "_load_from_bytes":
                 return lambda b: torch.load(
                     io.BytesIO(b), map_location="cpu", weights_only=False)
@@ -204,6 +205,13 @@ def load_optimize_geodesicShooting(file_name, path=None, verbose=True):
         raise FileNotFoundError(f"File {file_name} does not exist in {path}")
     with open(os.path.join(path, file_name), "rb") as f:
         opti_dict = CPU_Unpickler(f).load()
+
+    kernel_args = opti_dict.get("args", {}).get("kernelOperator")
+    if isinstance(kernel_args, dict) and kernel_args.get("name") == "PeriodicGaussianRKHS":
+        kernel = GaussianRKHS(tuple(kernel_args["sigma"]), normalized=False)
+        opti_dict["args"]["kernelOperator"] = kernel.get_all_arguments()
+        if not opti_dict["light_save"]:
+            opti_dict["mp"].kernelOperator = kernel
 
     if opti_dict["light_save"]:
         print(

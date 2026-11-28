@@ -8,7 +8,6 @@ import numpy as np
 from matplotlib.widgets import Button, CheckButtons, RadioButtons, Slider
 import torch
 
-from ...field_playground_core import DEFAULT_VECTOR_DISPLAY_SPACING
 from ..core import OPTIMIZABLE_INITIAL_FIELDS, SplineParameters
 from ..styles import INK_COLOR, PANEL_COLOR
 from .common import (
@@ -161,20 +160,19 @@ class ParameterMenu:
         *,
         on_parameter,
         on_model,
+        on_kernel,
         on_initialization,
         on_amplitude,
-        on_spacing,
         on_device,
     ) -> None:
         for name, slider in self.sliders.items():
             callback = {
                 "amplitude": on_amplitude,
-                "spacing": on_spacing,
                 "brush": lambda _value: None,
             }.get(name, on_parameter)
             slider.on_changed(partial(self._changed, name, callback))
         self.radios["model"].on_clicked(on_model)
-        self.radios["kernel"].on_clicked(on_parameter)
+        self.radios["kernel"].on_clicked(on_kernel)
         self.radios["initialization"].on_clicked(on_initialization)
         self.radios["device"].on_clicked(on_device)
         self.optimized_fields.on_clicked(lambda _label: on_parameter(0.0))
@@ -279,7 +277,6 @@ def _build_radios(fig, parameters: SplineParameters, device: str) -> dict[str, R
 
 def _build_sliders(fig, parameters: SplineParameters) -> dict[str, Slider]:
     specs = {
-        "rho": (_slider, [0.17, 0.69, 0.32, 0.028], r"$\rho$", 0, max(0.95, parameters.rho), parameters.rho),
         "alpha": (_slider, [0.13, 0.49, 0.14, 0.025], r"$\alpha$", 0, max(2, 1.5 * parameters.alpha), parameters.alpha),
         "beta": (_slider, [0.13, 0.43, 0.14, 0.025], r"$\beta$", 0, max(2, 1.5 * parameters.beta), parameters.beta),
         "gamma": (_log_slider, [0.13, 0.37, 0.14, 0.025], r"$\gamma$", parameters.gamma, -5, 1),
@@ -288,8 +285,11 @@ def _build_sliders(fig, parameters: SplineParameters) -> dict[str, Slider]:
         "amplitude": (_slider, [0.70, 0.64, 0.17, 0.025], "Amplitude", 0.01, 4, 0.5),
     }
     sliders = {name: factory(fig, *args) for name, (factory, *args) in specs.items()}
+    sliders["rho"] = _slider(
+        fig, [0.17, 0.69, 0.32, 0.028], r"$\rho$", 0,
+        max(0.9999, parameters.rho), parameters.rho, valfmt="%.4f",
+    )
     integer = {"valstep": 1, "valfmt": "%0.0f"}
-    sliders["spacing"] = _slider(fig, [0.70, 0.56, 0.17, 0.025], "Spacing", 1, 24, DEFAULT_VECTOR_DISPLAY_SPACING, **integer)
     rows = {"cost": 0.37, "steps": 0.31, "iterations": 0.25, "learning_rate": 0.19}
     for x, prefix, settings in (
         (0.69, "spline", parameters.spline),

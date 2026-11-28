@@ -3,12 +3,24 @@ from time import perf_counter
 
 import torch
 from torch.autograd.function import once_differentiable
+from torch.nn import functional as F
 
 from . import torchbox as tb
 from .conjugate_gradient import conjugate_gradient, jacobi_preconditioner
+from .reproducing_kernels import GaussianRKHS
 
 
 _CG_CONVERGENCE_CHECK_INTERVAL = 2
+
+
+def extend_spline_fields(image, fields, kernel):
+    """Extend intensities by their edge values and shooting fields by zero."""
+    if not isinstance(kernel, GaussianRKHS) or kernel.border_type != "constant":
+        return image, tuple(fields), (0, 0)
+    # One guard pixel beyond the sampled kernel radius in each direction.
+    y, x = (size // 2 + 1 for size in kernel.kernel.shape[-2:])
+    pad = (x, x, y, y)
+    return F.pad(image, pad, mode="replicate"), tuple(F.pad(v, pad) for v in fields), (y, x)
 
 
 def _apply_cometric(image_gradient, covector, rho, kernel_operator):
@@ -167,7 +179,7 @@ class _CometricInverse(torch.autograd.Function):
 
 
 class CometricOperator:
-    r"""Image-dependent cometric with a cached periodic spatial gradient.
+    r"""Image-dependent cometric with a cached spatial gradient.
 
     .. math::
         A_I u = (1-\rho)u + \rho\,K(u\nabla I)\cdot\nabla I.
@@ -179,13 +191,16 @@ class CometricOperator:
         rho,
         kernel_operator,
         dx_convention="pixel",
-        gradient_boundary="periodic",
+        gradient_boundary=None,
     ):
         self.rho = float(rho)
         if not 0 <= self.rho <= 1:
             raise ValueError("rho must be in [0, 1]")
 
         self.kernel_operator = kernel_operator
+        if gradient_boundary is None:
+            whole_space = isinstance(kernel_operator, GaussianRKHS) and kernel_operator.border_type == "constant"
+            gradient_boundary = "replicate" if whole_space else "periodic"
         self.image_gradient = tb.spatialGradient(
             image,
             dx_convention=dx_convention,

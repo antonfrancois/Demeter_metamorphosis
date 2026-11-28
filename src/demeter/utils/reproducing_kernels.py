@@ -1,5 +1,4 @@
 import math
-from numbers import Real
 from typing import Tuple, List
 import torch
 from torch.nn.functional import pad
@@ -496,9 +495,8 @@ class GaussianRKHS(torch.nn.Module):
     .. math::
         \mathrm{kernel} = \exp\left(\frac{-x^2}{2 \sigma^2}\right)
 
-    if normalised is True, the kernel will be L1 normalised: `kernel = kernel / kernel.sum()`
-    making it equivalent to factorizing by $\frac{1}{2 \pi}$ but less sensitive to the
-    discretisation choices..
+    By default the discrete weights are divided by their sum. With
+    `normalized=False`, the central weight is one for every sigma.
 
     Parameters:
     ---------------
@@ -507,9 +505,9 @@ class GaussianRKHS(torch.nn.Module):
     border_type (str):
         the padding mode to be applied before convolving.
         The expected modes are: ``'constant'``, ``'reflect'``,
-        ``'replicate'`` or ``'circular'``. Default: ``'reflect'``.
+        ``'replicate'`` or ``'circular'``. Default: ``'constant'``.
     normalized (bool):
-        If True, kernel will be L1 normalized. (kernle.max wil be 1)
+        If True, the kernel weights sum to one.
     kernel_reach (int):
         value times sigma that controls the distance in pixels between
         the center and the edge of the kernel. The greater it is
@@ -1238,57 +1236,6 @@ class _SelfAdjointLinear(torch.autograd.Function):
         else:
             grad_input = ctx.application(grad_output)
         return grad_input, None
-
-
-class PeriodicGaussianRKHS(torch.nn.Module):
-    """Forward Gaussian convolution on a 2D torus, with unit-peak spatial weights."""
-
-    def __init__(self, sigma):
-        super().__init__()
-        if isinstance(sigma, Real):
-            sigma = (sigma, sigma)
-        if isinstance(sigma, (str, bytes)):
-            raise ValueError("sigma must be a pixel width or a (y, x) pair")
-        self.sigma = tuple(float(s) for s in sigma)
-        if len(self.sigma) != 2 or not all(math.isfinite(s) and s > 0 for s in self.sigma):
-            raise ValueError("sigma must be one positive pixel width or a pair of finite positive widths (y, x)")
-        self._symbol_cache = None
-
-    def init_kernel(self, image):
-        if image.ndim != 4:
-            raise ValueError("PeriodicGaussianRKHS expects [B, C, H, W]")
-
-    def get_all_arguments(self):
-        return {"name": type(self).__name__, "sigma": self.sigma}
-
-    def _apply(self, fn):
-        self._symbol_cache = None
-        return super()._apply(fn)
-
-    def _convolve(self, field):
-        height, width = field.shape[-2:]
-        key = (height, width, field.dtype, field.device, self.sigma)
-        cached = self._symbol_cache
-        if cached is None or cached[0] != key:
-            with torch.inference_mode(False), torch.no_grad():
-                axes = []
-                for size, sigma, fft in zip((height, width), self.sigma, (torch.fft.fft, torch.fft.rfft)):
-                    # Periodize the sampled Gaussian, including all wraps on small images.
-                    weights = get_gaussian_kernel1d(
-                        sigma, normalized=False, kernel_reach=8, dtype=torch.float64
-                    ).flatten()
-                    offsets = torch.arange(weights.numel(), device=weights.device) - weights.numel() // 2
-                    folded = weights.new_zeros(size).scatter_add_(0, offsets % size, weights)
-                    axes.append(fft(folded).real.clamp_min_(0))  # Remove negative roundoff in the tail.
-                symbol = (axes[0][:, None] * axes[1]).to(field)
-                cached = (key, symbol)
-                self._symbol_cache = cached
-        return torch.fft.irfft2(torch.fft.rfft2(field) * cached[1], s=(height, width))
-
-    def forward(self, field):
-        if torch.is_grad_enabled() and field.requires_grad:
-            return _SelfAdjointLinear.apply(field, self._convolve)
-        return self._convolve(field)
 
 
 class SobolevFluidOperator(torch.nn.Module):

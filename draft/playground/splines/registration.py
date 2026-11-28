@@ -82,7 +82,6 @@ SHOOTING_OPTIMIZER_OPTIONS = {
     "dx_convention": "pixel",
     "lbfgs_max_iter": LBFGS_MAX_ITER,
     "lbfgs_history_size": LBFGS_HISTORY_SIZE,
-    "boundary": "periodic",
 }
 
 
@@ -108,6 +107,7 @@ def _zeroed_setup(
 def _initial_spline_variables(
     setup: SplineSetup,
     source: torch.Tensor,
+    kernel,
 ) -> SplinesVariables:
     variables = SplinesVariables.zeros(
         source,
@@ -126,7 +126,8 @@ def _initial_spline_variables(
             integration_steps=settings.steps,
             n_iter=settings.iterations,
             grad_coef=settings.learning_rate,
-            kernelOperator=_kernel_operator(setup.parameters),
+            kernelOperator=kernel,
+            boundary="legacy" if setup.parameters.kernel == "gaussian" else "periodic",
             **SHOOTING_OPTIMIZER_OPTIONS,
         )
         momenta = regression.optimized_momenta
@@ -146,10 +147,13 @@ def register_classic(
     *,
     device: str | torch.device = "auto",
     progress_callback: Callable[[int, int], None] | None = None,
+    kernel=None,
 ) -> RegistrationResult:
     """Optimize one classic endpoint registration from zero momentum."""
     if setup.images.target.shape[0] != 1 or setup.images.target_times != (1.0,):
         raise ValueError("classic registration requires one target at time 1")
+    if kernel is None:
+        kernel = _kernel_operator(setup.parameters)
     run_device = resolve_device(device)
     start = perf_counter()
     if "initial_momentum" not in setup.parameters.optimized_fields:
@@ -174,7 +178,8 @@ def register_classic(
         integration_steps=settings.steps,
         n_iter=settings.iterations,
         grad_coef=settings.learning_rate,
-        kernelOperator=_kernel_operator(setup.parameters),
+        kernelOperator=kernel,
+        boundary="periodic",
         **SHOOTING_OPTIMIZER_OPTIONS,
     )
     momenta = optimizer.optimized_momenta
@@ -199,12 +204,15 @@ def register_spline(
     *,
     device: str | torch.device = "auto",
     progress_callback: Callable[[int, int], None] | None = None,
+    kernel=None,
 ) -> RegistrationResult:
     """Optimize selected spline fields from a cold or geodesic-regression start."""
+    if kernel is None:
+        kernel = _kernel_operator(setup.parameters)
     run_device = resolve_device(device)
     source = setup.images.source.to(run_device)
     start = perf_counter()
-    variables_ini = _initial_spline_variables(setup, source)
+    variables_ini = _initial_spline_variables(setup, source, kernel)
     if not any(value.requires_grad and value.numel() for _, value in variables_ini):
         optimized_setup = _zeroed_setup(setup, variables_ini.initial_momentum)
         return RegistrationResult(
@@ -224,7 +232,7 @@ def register_spline(
     integrator = MetamorphosisSplineIntegrator(
         rho=setup.parameters.rho,
         control_times=setup.parameters.projected_control_times,
-        kernelOperator=_kernel_operator(setup.parameters),
+        kernelOperator=kernel,
         n_step=setup.parameters.spline.steps,
         cg_eps=setup.parameters.cg_tolerance,
         dx_convention="pixel",

@@ -2,7 +2,7 @@
 
 This playground can either integrate editable shooting fields or optimize them
 directly from source and target images. It supports classic endpoint
-registration and periodic 2D spline regression against timed observations.
+registration and 2D spline regression against timed observations.
 
 Run it from the repository root:
 
@@ -39,10 +39,12 @@ Press `P` or click **Parameter** for the categorized controls:
   normalized control-time line. Unchecked initial fields remain fixed;
   with a cold start they are zero, while a warm momentum remains at its
   regression value. Control jerks remain optimized. Both models support Sobolev and Gaussian kernels.
-  Gaussian width is measured in pixels. In Spline mode, the Gaussian wraps
-  periodically and uses unit-peak weights. The Python wrapper accepts the same
+  Gaussian width is measured in pixels. Both modes use Demeter’s `GaussianRKHS` with `normalized=False` (unit peak). Spline mode integrates on a padded grid with zero-extended initial momentum.
+  The solver extends image intensities by their nearest border value and integrates on a grid
+  enlarged by one kernel radius plus one pixel on each side. Observations and displayed
+  fields use the original field of view. The Python wrapper accepts the same
   width as `gaussian_sigma=3.0`, or separate widths as `gaussian_sigma=(sigma_y, sigma_x)`.
-- **Draw** contains brush size, amplitude, and vector-arrow spacing. Each
+- **Draw** contains brush size and amplitude. Each
   editable field remembers its own amplitude, shown as `[x...]` in the
   source-panel title;
 - **Numerical** contains a Cold/Warm spline initialization choice, the
@@ -76,6 +78,8 @@ acceleration, jerk, and control fields. The spline stage always uses
 source-cometric temporal block coordinates; saved and displayed shooting
 fields remain in physical coordinates.
 
+During registration, click **Stop** or press `S` to cancel and return to the previous fields and trajectory.
+
 Press `V` or click **View menu** to open the three-column display. Its source
 column reuses the control-time line to select which control jerk field is
 displayed, without changing the control topology. That selector
@@ -87,7 +91,7 @@ can show:
 - the source modified only by the accumulated photometric source,
   `I_phot(t)`, without advection.
 
-The deformation-only image replays the same periodic semi-Lagrangian transport
+The deformation-only image replays the same semi-Lagrangian transport
 as the spline integrator. The photometric-only image starts at the source and
 accumulates `dt * residuals_stock[k]` at fixed pixels. Dual `p`, `u`, `r`, and
 vector momentum `m` overlays are orange; primal `a = A_I u` and `v = K m`
@@ -101,7 +105,20 @@ The scalar primal field `a` uses `||.||_{I_t}`, while dual fields `p`, `u`, and
 `r` use `||.||_{I_t^*}`; no scalar spline field uses a plain L2 norm. The target
 panel shows the normalized MSE for whichever full, deformation-only, or
 photometric-only image is currently selected. It can also plot global
-optimization losses from the last registration.
+optimization losses from the last registration. The loss plot skips up to two
+initial iterations, keeping at least two points when available. The legend
+shows the final full loss, data loss, and weighted regularization cost.
+
+**Next target MSE** and **Closest target MSE** plot the full trajectory’s
+pixelwise mean squared error against the next or nearest target in time.
+Midpoint ties use the earlier target. After the last target both curves use
+that target. Dashed lines mark the source and placed target times.
+
+In **View → Current**, **Spacing (px)** controls the arrow grid. Gaussian
+velocity arrows use a uniform grid. **Trajectory scale** (default) fits the
+longest sampled arrow across all frames to 1.75 grid intervals. **Per-frame
+scale** fits each frame’s longest sampled arrow to the same length. Both
+modes hide arrows shorter than 0.1 grid intervals.
 
 The time slider has one value for every state node, including both endpoints.
 Orange downward knot markers are clickable; `[` and `]` jump to the previous or
